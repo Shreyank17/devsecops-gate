@@ -1,0 +1,12 @@
+flask
+werkzeug
+python-dotenv
+flask-limiter
+flask-login
+flask-mail
+flask-wtf
+requests
+gunicorn
+bandit
+detect-secrets
+pip-audit

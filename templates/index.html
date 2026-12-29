@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DevSecOps Gate | Security Terminal</title>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg-color: #0a0a0a;
+      --term-bg: #111111;
+      --neon-green: #00ff41;
+      --neon-red: #ff003c;
+      --text-gray: #888888;
+      --border-color: #333333;
+    }
+
+    body {
+      background-color: var(--bg-color);
+      color: var(--neon-green);
+      font-family: 'Fira Code', monospace;
+      margin: 0;
+      padding: 40px 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      background-image: 
+        linear-gradient(rgba(0, 255, 65, 0.05) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 255, 65, 0.05) 1px, transparent 1px);
+      background-size: 30px 30px;
+    }
+
+    .terminal-window {
+      background-color: var(--term-bg);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      width: 100%;
+      max-width: 800px;
+      box-shadow: 0 0 20px rgba(0, 255, 65, 0.1);
+      overflow: hidden;
+    }
+
+    .terminal-header {
+      background-color: #1a1a1a;
+      padding: 10px 15px;
+      display: flex;
+      align-items: center;
+      border-bottom: 1px solid var(--border-color);
+    }
+
+    .dot { height: 12px; width: 12px; border-radius: 50%; margin-right: 8px; }
+    .dot.red { background-color: #ff5f56; }
+    .dot.yellow { background-color: #ffbd2e; }
+    .dot.green { background-color: #27c93f; }
+
+    .terminal-title { color: var(--text-gray); font-size: 12px; margin-left: auto; margin-right: auto; }
+    .terminal-body { padding: 30px; }
+
+    h1 {
+      color: var(--neon-green);
+      text-align: center;
+      text-shadow: 0 0 10px rgba(0, 255, 65, 0.5);
+      margin-bottom: 5px;
+      font-size: 24px;
+    }
+
+    p.subtitle { text-align: center; color: var(--text-gray); font-size: 14px; margin-bottom: 30px; }
+
+    .form-group { margin-bottom: 20px; }
+    .form-control {
+      width: 100%; padding: 15px; background: transparent; border: 1px solid var(--border-color);
+      color: var(--neon-green); font-family: inherit; border-radius: 4px; box-sizing: border-box; outline: none; transition: all 0.3s;
+    }
+    .form-control:focus { border-color: var(--neon-green); box-shadow: 0 0 10px rgba(0,255,65,0.2); }
+    select.form-control option { background: var(--term-bg); color: var(--neon-green); }
+
+    .upload-zone {
+      border: 2px dashed var(--border-color); padding: 30px; text-align: center;
+      border-radius: 6px; transition: all 0.3s ease; display: none;
+    }
+    .upload-zone:hover { border-color: var(--neon-green); background-color: rgba(0, 255, 65, 0.05); }
+    
+    input[type="file"] { display: none; }
+    .custom-file-upload {
+      display: inline-block; padding: 10px 20px; cursor: pointer; background: transparent;
+      color: var(--neon-green); border: 1px solid var(--neon-green); border-radius: 4px;
+      font-family: inherit; font-weight: 600; transition: all 0.3s;
+    }
+    .custom-file-upload:hover { background: var(--neon-green); color: var(--bg-color); box-shadow: 0 0 15px rgba(0, 255, 65, 0.4); }
+    #fileName { margin-left: 10px; color: var(--text-gray); font-size: 14px; }
+
+    button.scan-btn {
+      width: 100%; padding: 15px; background: transparent; color: var(--neon-green);
+      border: 1px solid var(--neon-green); border-radius: 4px; font-size: 16px;
+      font-weight: 600; font-family: inherit; cursor: pointer; text-transform: uppercase;
+      letter-spacing: 2px; transition: all 0.3s;
+    }
+    button.scan-btn:hover { background: var(--neon-green); color: var(--bg-color); box-shadow: 0 0 20px rgba(0, 255, 65, 0.6); }
+    button.scan-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    #resultContainer { display: none; margin-top: 30px; border-top: 1px solid var(--border-color); padding-top: 20px; }
+    
+    .status-block { text-align: center; padding: 20px; border-radius: 6px; margin-bottom: 20px; font-size: 20px; font-weight: bold; }
+    .status-block.pass { background-color: rgba(0, 255, 65, 0.1); border: 1px solid var(--neon-green); color: var(--neon-green); box-shadow: 0 0 15px rgba(0, 255, 65, 0.2); }
+    .status-block.block { background-color: rgba(255, 0, 60, 0.1); border: 1px solid var(--neon-red); color: var(--neon-red); box-shadow: 0 0 15px rgba(255, 0, 60, 0.2); }
+
+    table { width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 14px; }
+    th, td { text-align: left; padding: 10px; border-bottom: 1px solid var(--border-color); }
+    th { color: var(--text-gray); font-weight: normal; } td { color: #dddddd; }
+
+    .sev-HIGH { color: var(--neon-red); font-weight: bold; text-shadow: 0 0 5px rgba(255,0,60,0.5); }
+    .sev-MEDIUM { color: #ffbd2e; font-weight: bold; }
+    .sev-LOW { color: #00bfff; font-weight: bold; }
+
+    .loader { display: none; text-align: center; color: var(--neon-green); margin-top: 20px; font-size: 16px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+
+  <div class="terminal-window">
+    <div class="terminal-header">
+      <div class="dot red"></div><div class="dot yellow"></div><div class="dot green"></div>
+      <div class="terminal-title">root@devsecops-gate:~#</div>
+    </div>
+    
+    <div class="terminal-body">
+      <h1>[ SYSTEM SECURITY SCANNER ]</h1>
+      <p class="subtitle">> Initialize automated security audit</p>
+
+      <!-- Dropdown for scan type -->
+      <div class="form-group">
+        <select id="scanType" class="form-control" onchange="toggleInputs()">
+          <option value="file">📁 Source Code File (.py, .zip, .txt)</option>
+          <option value="url">🌐 Website / App URL</option>
+          <option value="apk">📱 Android APK File</option>
+        </select>
+      </div>
+
+      <!-- File Upload Area -->
+      <div id="fileUploadArea" class="upload-zone" style="display: block;">
+        <label for="fileInput" class="custom-file-upload">📂 SELECT FILE</label>
+        <input type="file" id="fileInput" accept=".py,.txt,.zip,.apk">
+        <span id="fileName">No file selected</span>
+      </div>
+
+      <!-- URL Input Area -->
+      <div id="urlInputArea" class="form-group" style="display: none;">
+        <input type="text" id="urlInput" class="form-control" placeholder="https://example.com">
+      </div>
+
+      <button class="scan-btn" id="scanBtn" onclick="upload()">INITIATE SCAN_</button>
+
+      <div id="loader" class="loader">
+        > Initializing scan protocol...<br>
+        [ Please wait ]
+      </div>
+
+      <div id="resultContainer">
+        <div id="statusBlock" class="status-block"></div>
+        <div id="summaryBlock" style="color: var(--text-gray); font-size: 14px; margin-bottom: 15px;"></div>
+        <div id="tableContainer"></div>
+      </div>
+
+    </div>
+  </div>
+
+  <script>
+    function toggleInputs() {
+      const type = document.getElementById('scanType').value;
+      const fileArea = document.getElementById('fileUploadArea');
+      const urlArea = document.getElementById('urlInputArea');
+      const fileInput = document.getElementById('fileInput');
+
+      if (type === 'url') {
+        fileArea.style.display = 'none';
+        urlArea.style.display = 'block';
+        fileInput.value = '';
+      } else if (type === 'apk') {
+        fileArea.style.display = 'block';
+        urlArea.style.display = 'none';
+        fileInput.accept = '.apk';
+        document.getElementById('fileName').textContent = 'No APK selected';
+      } else {
+        fileArea.style.display = 'block';
+        urlArea.style.display = 'none';
+        fileInput.accept = '.py,.txt,.zip';
+        document.getElementById('fileName').textContent = 'No file selected';
+      }
+    }
+
+    document.getElementById('fileInput').addEventListener('change', function(e) {
+      const fileName = e.target.files[0] ? e.target.files[0].name : 'No file selected';
+      document.getElementById('fileName').textContent = fileName;
+    });
+
+    async function upload() {
+      const type = document.getElementById('scanType').value;
+      const scanBtn = document.getElementById('scanBtn');
+      const loader = document.getElementById('loader');
+      const resultContainer = document.getElementById('resultContainer');
+
+      scanBtn.disabled = true;
+      scanBtn.textContent = "SCANNING...";
+      resultContainer.style.display = 'none';
+      loader.style.display = 'block';
+
+      let endpoint = '/api/scan/ui';
+      let fetchOptions = { method: 'POST' };
+
+      if (type === 'url') {
+        const url = document.getElementById('urlInput').value;
+        if (!url) { alert('Please enter a URL'); resetUI(); return; }
+        endpoint = '/api/scan/url';
+        fetchOptions.headers = { 'Content-Type': 'application/json' };
+        fetchOptions.body = JSON.stringify({ url: url });
+        loader.innerHTML = "> Analyzing URL headers...<br>> Fetching HTML source...<br>> Checking for secrets...<br>[ Please wait ]";
+      } else {
+        const file = document.getElementById('fileInput').files[0];
+        if (!file) { alert('Please select a file'); resetUI(); return; }
+        
+        const form = new FormData();
+        form.append('file', file);
+        fetchOptions.body = form;
+
+        if (type === 'apk') {
+          endpoint = '/api/scan/apk';
+          loader.innerHTML = "> Unpacking APK archive...<br>> Extracting strings.xml...<br>> Auditing AndroidManifest.xml...<br>[ Please wait ]";
+        } else {
+          endpoint = '/api/scan/ui';
+          loader.innerHTML = "> Running Bandit...<br>> Checking for Secrets...<br>> Auditing Dependencies...<br>[ Please wait ]";
+        }
+      }
+
+      try {
+        const res = await fetch(endpoint, fetchOptions);
+        const data = await res.json();
+        displayResults(data);
+      } catch (err) {
+        alert("Error connecting to server.");
+        resetUI();
+      }
+    }
+
+    function resetUI() {
+      document.getElementById('loader').style.display = 'none';
+      document.getElementById('scanBtn').disabled = false;
+      document.getElementById('scanBtn').textContent = "INITIATE SCAN_";
+    }
+
+    function displayResults(data) {
+      resetUI();
+      document.getElementById('resultContainer').style.display = 'block';
+
+      const statusBlock = document.getElementById('statusBlock');
+      const summaryBlock = document.getElementById('summaryBlock');
+      const tableContainer = document.getElementById('tableContainer');
+
+      if (data.error) {
+        statusBlock.className = 'status-block block';
+        statusBlock.textContent = '❌ ERROR: ' + data.error;
+        tableContainer.innerHTML = '';
+        summaryBlock.innerHTML = '';
+        return;
+      }
+
+      if (data.decision === 'PASS') {
+        statusBlock.className = 'status-block pass';
+        statusBlock.textContent = '✅ PASS: RELEASE PERMITTED';
+      } else {
+        statusBlock.className = 'status-block block';
+        statusBlock.textContent = '🚨 BLOCK: VULNERABILITIES DETECTED';
+      }
+
+      summaryBlock.innerHTML = `
+        Total Findings: ${data.total_findings} | 
+        Critical: <span class="sev-HIGH">${data.summary.critical}</span> | 
+        High: <span class="sev-HIGH">${data.summary.high}</span> | 
+        Medium: <span class="sev-MEDIUM">${data.summary.medium}</span> | 
+        Low: <span class="sev-LOW">${data.summary.low}</span>
+      `;
+
+      if (data.findings.length > 0) {
+        let tableHTML = `<table><thead><tr><th>TOOL</th><th>SEVERITY</th><th>TYPE</th><th>DETAILS</th></tr></thead><tbody>`;
+        data.findings.forEach(f => {
+          tableHTML += `
+            <tr>
+              <td>${f.tool || 'N/A'}</td>
+              <td class="sev-${f.severity}">${f.severity || 'N/A'}</td>
+              <td>${f.type || 'N/A'}</td>
+              <td>${f.detail || ''} ${f.line ? '(Line ' + f.line + ')' : ''}</td>
+            </tr>
+          `;
+        });
+        tableHTML += `</tbody></table>`;
+        tableContainer.innerHTML = tableHTML;
+      } else {
+        tableContainer.innerHTML = '<p style="color:var(--neon-green);">> No vulnerabilities found. Target is secure.</p>';
+      }
+    }
+  </script>
+</body>
+</html>

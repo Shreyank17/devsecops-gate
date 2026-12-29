@@ -1,0 +1,515 @@
+from flask import Flask, request, jsonify, render_template, redirect, url_for
+from werkzeug.utils import secure_filename
+from werkzeug.security import generate_password_hash, check_password_hash
+import os, uuid, subprocess, json, sqlite3
+from functools import wraps
+import hmac
+import ipaddress
+import socket
+import zipfile
+import tempfile
+import shutil
+import logging
+from urllib.parse import urlparse
+import requests
+from itsdangerous import URLSafeTimedSerializer
+
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from dotenv import load_dotenv
+from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
+from flask_mail import Mail, Message
+from flask_wtf.csrf import CSRFProtect
+
+load_dotenv()
+
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
+
+# ---------- Secrets (fail loudly if missing) ----------
+SECRET_KEY = os.environ.get("FLASK_SECRET_KEY")
+if not SECRET_KEY:
+    raise RuntimeError("FLASK_SECRET_KEY must be set in .env")
+app.config['SECRET_KEY'] = SECRET_KEY
+
+API_KEY = os.environ.get("GATE_API_KEY")
+if not API_KEY:
+    raise RuntimeError("GATE_API_KEY must be set in .env")
+
+# ---------- Harden cookies ----------
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("FLASK_ENV") == "production",
+)
+
+# ---------- Email ----------
+app.config['MAIL_SERVER'] = 'smtp.gmail.com'
+app.config['MAIL_PORT'] = 587
+app.config['MAIL_USE_TLS'] = True
+app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME')
+app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
+mail = Mail(app)
+
+# ---------- Rate limit ----------
+limiter = Limiter(get_remote_address, app=app, default_limits=["60 per minute"])
+
+# ---------- CSRF ----------
+csrf = CSRFProtect(app)
+
+# ---------- Login ----------
+login_manager = LoginManager()
+login_manager.init_app(app)
+login_manager.login_view = 'login'
+login_manager.session_protection = "strong"
+
+# ---------- Logging ----------
+logging.basicConfig(level=logging.INFO)
+
+# ---------- Database ----------
+def init_db():
+    with sqlite3.connect('users.db') as conn:
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                email TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL
+            )
+        ''')
+
+init_db()
+
+class User(UserMixin):
+    def __init__(self, id, username):
+        self.id = id
+        self.username = username
+
+@login_manager.user_loader
+def load_user(user_id):
+    with sqlite3.connect('users.db') as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if row:
+        return User(id=row[0], username=row[1])
+    return None
+
+UPLOAD_DIR = os.path.join(app.root_path, "uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+ALLOWED_EXT = {".py", ".txt", ".zip"}  # .apk handled separately
+
+# ---------- Reset tokens ----------
+serializer = URLSafeTimedSerializer(app.config['SECRET_KEY'])
+
+def generate_reset_token(email, password_hash):
+    return serializer.dumps(
+        {"email": email, "pw": password_hash[-12:]},
+        salt='password-reset-salt'
+    )
+
+def verify_reset_token(token, expiration=3600):
+    try:
+        data = serializer.loads(token, salt='password-reset-salt', max_age=expiration)
+        return data["email"], data["pw"]
+    except Exception:
+        return None
+
+# ==========================================
+#             AUTH ROUTES
+# ==========================================
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        username = request.form.get("username")
+        email = request.form.get("email")
+        password = request.form.get("password")
+
+        if not username or not email or not password:
+            return render_template("register.html", error="All fields are required.")
+
+        with sqlite3.connect('users.db') as conn:
+            existing = conn.execute(
+                "SELECT * FROM users WHERE username = ? OR email = ?",
+                (username, email)
+            ).fetchone()
+            if existing:
+                return render_template("register.html", error="Username or Email already exists.")
+
+            hashed_password = generate_password_hash(password)
+            conn.execute(
+                "INSERT INTO users (username, email, password) VALUES (?, ?, ?)",
+                (username, email, hashed_password)
+            )
+
+        return redirect(url_for('login'))
+
+    return render_template("register.html")
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username")
+        password = request.form.get("password")
+
+        with sqlite3.connect('users.db') as conn:
+            user_data = conn.execute(
+                "SELECT * FROM users WHERE username = ?", (username,)
+            ).fetchone()
+
+        if user_data and check_password_hash(user_data[3], password):
+            login_user(User(id=user_data[0], username=user_data[1]))
+            return redirect(url_for('index'))
+        return render_template("login.html", error="Invalid credentials. Access Denied.")
+
+    return render_template("login.html")
+
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()
+    return redirect(url_for('login'))
+
+@app.route("/forgot_password", methods=["GET", "POST"])
+def forgot_password():
+    if request.method == "POST":
+        email = request.form.get("email")
+
+        with sqlite3.connect('users.db') as conn:
+            user = conn.execute(
+                "SELECT * FROM users WHERE email = ?", (email,)
+            ).fetchone()
+
+        if user:
+            token = generate_reset_token(email, user[3])
+            reset_url = url_for('reset_password', token=token, _external=True)
+
+            msg = Message('DevSecOps Gate - Password Reset', recipients=[email])
+            msg.body = f'''Hello {user[1]},
+
+You requested a password reset for your DevSecOps Gate account.
+Click the link below to reset your password. This link expires in 1 hour.
+
+{reset_url}
+
+If you did not request this, please ignore this email.
+'''
+            try:
+                mail.send(msg)
+            except Exception:
+                app.logger.exception("Failed to send password reset email")
+
+        return render_template("forgot.html", message="If this email is registered, a reset link has been sent.")
+
+    return render_template("forgot.html")
+
+@app.route("/reset_password/<token>", methods=["GET", "POST"])
+def reset_password(token):
+    result = verify_reset_token(token)
+    if not result:
+        return render_template("forgot.html", message="The reset link is invalid or has expired.")
+
+    email, pw_snippet = result
+
+    # Check token is still valid for current password
+    with sqlite3.connect('users.db') as conn:
+        user = conn.execute(
+            "SELECT password FROM users WHERE email = ?", (email,)
+        ).fetchone()
+    if not user or user[0][-12:] != pw_snippet:
+        return render_template("forgot.html", message="The reset link is invalid or has expired.")
+
+    if request.method == "POST":
+        new_password = request.form.get("password")
+        hashed = generate_password_hash(new_password)
+
+        with sqlite3.connect('users.db') as conn:
+            conn.execute(
+                "UPDATE users SET password = ? WHERE email = ?", (hashed, email)
+            )
+
+        return redirect(url_for('login'))
+
+    return render_template("reset_password.html", token=token)
+
+# ==========================================
+#        API KEY DECORATOR
+# ==========================================
+def require_api_key(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        key = request.headers.get("X-API-Key")
+        if not key or not hmac.compare_digest(key, API_KEY):
+            return jsonify(error="Unauthorized. Invalid API Key."), 401
+        return f(*args, **kwargs)
+    return wrapper
+
+# ==========================================
+#           SCANNING LOGIC
+# ==========================================
+def format_response(findings):
+    blocking = {"HIGH", "CRITICAL"}
+    blocked = any(f.get("severity") in blocking for f in findings)
+    return {
+        "release_allowed": not blocked,
+        "decision": "BLOCK" if blocked else "PASS",
+        "total_findings": len(findings),
+        "findings": findings,
+        "summary": {
+            "critical": sum(1 for f in findings if f.get("severity") == "CRITICAL"),
+            "high": sum(1 for f in findings if f.get("severity") == "HIGH"),
+            "medium": sum(1 for f in findings if f.get("severity") == "MEDIUM"),
+            "low": sum(1 for f in findings if f.get("severity") == "LOW"),
+        }
+    }
+
+def run_scans(filepath):
+    findings = []
+    workdir = None
+    try:
+        # If zip, extract into a temp dir and scan the contents
+        if filepath.lower().endswith(".zip"):
+            workdir = tempfile.mkdtemp(prefix="scan_")
+            try:
+                with zipfile.ZipFile(filepath) as zf:
+                    zf.extractall(workdir)
+            except zipfile.BadZipFile:
+                return format_response([])
+            target = workdir
+        else:
+            target = filepath
+
+        # Bandit (Python code)
+        try:
+            proc = subprocess.run(
+                ["bandit", "-f", "json", "-q", target],
+                capture_output=True, text=True, timeout=60
+            )
+            if proc.stdout:
+                for issue in json.loads(proc.stdout).get("results", []):
+                    findings.append({
+                        "tool": "bandit",
+                        "severity": issue.get("issue_severity", "LOW"),
+                        "type": issue.get("test_name"),
+                        "detail": issue.get("issue_text"),
+                        "line": issue.get("line_number"),
+                    })
+        except Exception:
+            app.logger.exception("bandit failed")
+
+        # detect-secrets
+        try:
+            proc = subprocess.run(
+                ["detect-secrets", "scan", target, "--all-files"],
+                capture_output=True, text=True, timeout=60
+            )
+            if proc.stdout:
+                for fpath, secrets in json.loads(proc.stdout).get("results", {}).items():
+                    for s in secrets:
+                        findings.append({
+                            "tool": "detect-secrets",
+                            "severity": "HIGH",
+                            "type": s.get("type", "Secret"),
+                            "detail": f"Potential secret at line {s.get('line_number')}",
+                            "line": s.get("line_number"),
+                        })
+        except Exception:
+            app.logger.exception("detect-secrets failed")
+
+        # pip-audit: find requirements.txt inside target
+        req_path = None
+        if os.path.isdir(target):
+            for root, _, files in os.walk(target):
+                if "requirements.txt" in files:
+                    req_path = os.path.join(root, "requirements.txt")
+                    break
+        elif os.path.basename(target) == "requirements.txt":
+            req_path = target
+
+        if req_path and os.path.exists(req_path):
+            try:
+                proc = subprocess.run(
+                    ["pip-audit", "-r", req_path, "-f", "json"],
+                    capture_output=True, text=True, timeout=120
+                )
+                if proc.stdout:
+                    for vuln in json.loads(proc.stdout):
+                        findings.append({
+                            "tool": "pip-audit",
+                            "severity": "HIGH",
+                            "type": vuln.get("id"),
+                            "detail": f"{vuln.get('name')} {vuln.get('version')} vulnerable",
+                        })
+            except Exception:
+                app.logger.exception("pip-audit failed")
+
+        return format_response(findings)
+    finally:
+        if workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+# ==========================================
+#       WEB ROUTES
+# ==========================================
+@app.route("/")
+@login_required
+def index():
+    return render_template("index.html", user=current_user.username)
+
+def _check_ext(filename):
+    ext = os.path.splitext(filename)[1].lower()
+    return ext if ext in ALLOWED_EXT else None
+
+@app.route("/api/scan/ui", methods=["POST"])
+@login_required
+def scan_ui():
+    if 'file' not in request.files:
+        return jsonify(error="No file uploaded"), 400
+    f = request.files['file']
+    if f.filename == '':
+        return jsonify(error="Empty filename"), 400
+
+    ext = _check_ext(f.filename)
+    if not ext:
+        return jsonify(error="File type not allowed"), 400
+
+    safe_name = secure_filename(f.filename) or f"upload{ext}"
+    filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}_{safe_name}")
+    try:
+        f.save(filepath)
+        return jsonify(run_scans(filepath))
+    finally:
+        if os.path.exists(filepath):
+            os.remove(filepath)
+
+def is_safe_url(url: str) -> bool:
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(p.hostname, None)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast):
+            return False
+    return True
+
+@app.route("/api/scan/url", methods=["POST"])
+@login_required
+def scan_url():
+    data = request.get_json() or {}
+    url = data.get("url")
+    if not url or not is_safe_url(url):
+        return jsonify(error="Invalid or disallowed URL"), 400
+
+    findings = []
+    temp_html = None
+    try:
+        response = requests.get(url, timeout=10, allow_redirects=False)
+
+        if url.startswith("http://"):
+            findings.append({
+                "tool": "url-scanner",
+                "severity": "HIGH",
+                "type": "Insecure Protocol",
+                "detail": "Website uses HTTP instead of HTTPS",
+            })
+
+        temp_html = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}.html")
+        with open(temp_html, "w", encoding="utf-8") as fh:
+            fh.write(response.text)
+
+        proc = subprocess.run(
+            ["detect-secrets", "scan", temp_html, "--all-files"],
+            capture_output=True, text=True
+        )
+        if proc.stdout:
+            for fpath, secrets in json.loads(proc.stdout).get("results", {}).items():
+                for s in secrets:
+                    findings.append({
+                        "tool": "detect-secrets",
+                        "severity": "HIGH",
+                        "type": s.get("type", "Secret"),
+                        "detail": "Potential secret found in website source",
+                    })
+    except Exception as e:
+        return jsonify(error=f"Failed to reach URL: {str(e)}"), 400
+    finally:
+        if temp_html and os.path.exists(temp_html):
+            os.remove(temp_html)
+
+    return format_response(findings)
+
+@app.route("/api/scan/apk", methods=["POST"])
+@login_required
+def scan_apk():
+    if 'file' not in request.files:
+        return jsonify(error="No file uploaded"), 400
+    f = request.files['file']
+    if not f.filename.endswith(".apk"):
+        return jsonify(error="File must be an .apk"), 400
+
+    findings = []
+    content = f.read()
+
+    # NOTE: This is a basic static string check (stub).
+    # Real APK analysis requires unzipping classes.dex and AndroidManifest.xml.
+    if b"firebase" in content.lower() and b"api_key" in content.lower():
+        findings.append({
+            "tool": "apk-scanner",
+            "severity": "HIGH",
+            "type": "Hardcoded Key",
+            "detail": "Found hardcoded Firebase API key.",
+        })
+    if b"http://" in content.lower():
+        findings.append({
+            "tool": "apk-scanner",
+            "severity": "MEDIUM",
+            "type": "Cleartext Traffic",
+            "detail": "App allows HTTP traffic.",
+        })
+    if len(findings) == 0:
+        findings.append({
+            "tool": "apk-scanner",
+            "severity": "LOW",
+            "type": "Static Analysis",
+            "detail": "Basic string analysis complete.",
+        })
+    return format_response(findings)
+
+@app.route("/api/scan", methods=["POST"])
+@require_api_key
+def scan_api():
+    if 'file' not in request.files:
+        return jsonify(error="No file uploaded"), 400
+    f = request.files['file']
+    if f.filename == '':
+        return jsonify(error="Empty filename"), 400
+
+    ext = _check_ext(f.filename)
+    if not ext:
+        return jsonify(error="File type not allowed"), 400
+
+    safe_name = secure_filename(f.filename) or "upload.py"
+    filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}_{safe_name}")
+    try:
+        f.save(filepath)
+        return jsonify(run_scans(filepath))
+    finally:
+        if os.path.exists(filepath):
+            os.remove(filepath)
+
+# Exempt the JSON scan endpoints from CSRF (they're API, not browser forms)
+csrf.exempt(scan_ui)
+csrf.exempt(scan_url)
+csrf.exempt(scan_apk)
+csrf.exempt(scan_api)
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)

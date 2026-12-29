@@ -1,0 +1,11 @@
+[33mcommit d08c42a73f1f173b3bc01c97f07c20ad69d37dec[m
+Author: Shreyank17 <shreyankbs.cs25@bmsce.ac.in>
+Date:   Thu Nov 26 00:40:56 2026 +0530
+
+    Remove .env from tracking
+
+[33mcommit 29a4206bd459a4e0b61ed5a0ec4b8856b5322211[m
+Author: Shreyank17 <shreyankbs.cs25@bmsce.ac.in>
+Date:   Thu Nov 26 00:11:43 2026 +0530
+
+    Initial commit - DevSecOps Gate
