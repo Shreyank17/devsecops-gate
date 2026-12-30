@@ -1,7 +1,7 @@
-from flask import Flask, request, jsonify, render_template, redirect, url_for
+from flask import Flask, request, jsonify, render_template, redirect, url_for, session
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
-import os, uuid, subprocess, json, sqlite3
+import os, uuid, subprocess, json, sqlite3, random
 from functools import wraps
 import hmac
 import ipaddress
@@ -12,13 +12,12 @@ import shutil
 import logging
 from urllib.parse import urlparse
 import requests
-from itsdangerous import URLSafeTimedSerializer
 
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from dotenv import load_dotenv
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
-from flask_mail import Mail, Message
+from flask_mail import Mail
 from flask_wtf.csrf import CSRFProtect
 from email_validator import validate_email, EmailNotValidError
 from disposable_email_domains import blocklist
@@ -28,10 +27,9 @@ load_dotenv()
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
 
-# ---------- Secrets (safe fallback so app starts even if env missing) ----------
+# ---------- Secrets ----------
 SECRET_KEY = os.environ.get("FLASK_SECRET_KEY") or "devsecops-gate-secret-key-fallback-999"
 app.config['SECRET_KEY'] = SECRET_KEY
-
 API_KEY = os.environ.get("GATE_API_KEY") or "devsecops-gate-api-key-fallback-999"
 
 # ---------- Harden cookies ----------
@@ -41,16 +39,15 @@ app.config.update(
     SESSION_COOKIE_SECURE=os.environ.get("FLASK_ENV") == "production",
 )
 
-# ---------- Flask-Mail config (kept for compatibility, not used for sending) ----------
+# ---------- Mail (kept for init compatibility) ----------
 app.config['MAIL_SERVER'] = 'smtp.gmail.com'
 app.config['MAIL_PORT'] = 587
 app.config['MAIL_USE_TLS'] = True
 app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME')
 app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
-app.config['MAIL_DEFAULT_SENDER'] = os.environ.get('MAIL_USERNAME')
 mail = Mail(app)
 
-# ---------- Brevo HTTP API Email Sender (works on Render free tier) ----------
+# ---------- Brevo HTTP API Sender ----------
 def send_email_via_brevo(to_email, subject, body):
     api_key = os.environ.get("BREVO_API_KEY")
     sender_email = os.environ.get("MAIL_USERNAME")
@@ -59,10 +56,7 @@ def send_email_via_brevo(to_email, subject, body):
 
     resp = requests.post(
         "https://api.brevo.com/v3/smtp/email",
-        headers={
-            "api-key": api_key,
-            "Content-Type": "application/json"
-        },
+        headers={"api-key": api_key, "Content-Type": "application/json"},
         json={
             "sender": {"email": sender_email, "name": "DevSecOps Gate"},
             "to": [{"email": to_email}],
@@ -86,7 +80,7 @@ login_manager.session_protection = "strong"
 
 logging.basicConfig(level=logging.INFO)
 
-# ---------- Database Setup (Self-Healing) ----------
+# ---------- Database Setup ----------
 def init_db():
     with sqlite3.connect('users.db') as conn:
         conn.execute('''
@@ -95,17 +89,9 @@ def init_db():
                 username TEXT UNIQUE NOT NULL,
                 email TEXT UNIQUE NOT NULL,
                 password TEXT NOT NULL,
-                is_verified INTEGER DEFAULT 0
+                is_verified INTEGER DEFAULT 1
             )
         ''')
-        try:
-            conn.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass
-        try:
-            conn.execute("UPDATE users SET is_verified = 1 WHERE is_verified IS NULL")
-        except Exception:
-            pass
 
 init_db()
 
@@ -126,46 +112,25 @@ UPLOAD_DIR = os.path.join(app.root_path, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 ALLOWED_EXT = {".py", ".txt", ".zip"}
 
-# ---------- Token Serializers ----------
-serializer = URLSafeTimedSerializer(app.config['SECRET_KEY'])
-
-def generate_reset_token(email, password_hash):
-    return serializer.dumps(
-        {"email": email, "pw": password_hash[-12:]},
-        salt='password-reset-salt'
-    )
-
-def verify_reset_token(token, expiration=3600):
-    try:
-        data = serializer.loads(token, salt='password-reset-salt', max_age=expiration)
-        return data["email"], data["pw"]
-    except Exception:
-        return None
-
-def generate_verify_token(email):
-    return serializer.dumps(email, salt='email-verify-salt')
-
-def verify_email_token(token, expiration=86400):
-    try:
-        return serializer.loads(token, salt='email-verify-salt', max_age=expiration)
-    except Exception:
-        return None
+# ---------- In-memory pending OTP store ----------
+# key: email -> {username, password_hash, otp, expires_at}
+pending_registrations = {}
 
 # ==========================================
-#             AUTH ROUTES
+#         REGISTRATION WITH OTP
 # ==========================================
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
     if request.method == "POST":
-        username = request.form.get("username")
-        email = request.form.get("email")
-        password = request.form.get("password")
+        username = request.form.get("username", "").strip()
+        email = request.form.get("email", "").strip()
+        password = request.form.get("password", "")
 
         if not username or not email or not password:
             return render_template("register.html", error="All fields are required.")
 
-        # LAYER 1: Format + MX deliverability validation
+        # LAYER 1: Format + MX record check
         try:
             email_info = validate_email(email, check_deliverability=True)
             email = email_info.normalized
@@ -174,7 +139,7 @@ def register():
         except Exception:
             return render_template("register.html", error="Invalid email address or domain cannot receive emails.")
 
-        # LAYER 2: Disposable domain blocking
+        # LAYER 2: Disposable domain check
         domain = email.rsplit("@", 1)[-1].lower()
         if domain in blocklist:
             return render_template(
@@ -182,6 +147,7 @@ def register():
                 error="Disposable email addresses are not allowed. Please use a permanent email."
             )
 
+        # Check if username/email already registered in DB
         with sqlite3.connect('users.db') as conn:
             existing = conn.execute(
                 "SELECT * FROM users WHERE username = ? OR email = ?",
@@ -190,56 +156,107 @@ def register():
             if existing:
                 return render_template("register.html", error="Username or Email already exists.")
 
-            hashed_password = generate_password_hash(password)
-            conn.execute(
-                "INSERT INTO users (username, email, password, is_verified) VALUES (?, ?, ?, 0)",
-                (username, email, hashed_password)
-            )
+        # Generate 6-digit OTP valid for 10 minutes
+        otp_code = str(random.randint(100000, 999999))
+        pending_registrations[email] = {
+            "username": username,
+            "password_hash": generate_password_hash(password),
+            "otp": otp_code,
+            "expires_at": __import__("time").time() + 600  # 10 minutes
+        }
 
-        # LAYER 3: Send verification link via Brevo HTTP API
-        token = generate_verify_token(email)
-        verify_url = url_for('verify_email', token=token, _external=True)
+        # Send OTP via Brevo
+        body = f"""Hello {username},
 
-        body = f'''Hello {username},
+Your verification code for DevSecOps Gate registration is:
 
-Please verify your email address by clicking the link below:
+{otp_code}
 
-{verify_url}
-
-This link expires in 24 hours.
-If you did not create this account, ignore this email.
-'''
+This code expires in 10 minutes. If you did not request this, ignore this email.
+"""
         try:
-            send_email_via_brevo(email, 'DevSecOps Gate - Verify Your Email', body)
+            send_email_via_brevo(email, 'DevSecOps Gate - Your OTP Verification Code', body)
         except Exception:
-            app.logger.exception("Failed to send verification email via Brevo")
-            with sqlite3.connect('users.db') as conn:
-                conn.execute("DELETE FROM users WHERE email = ?", (email,))
+            app.logger.exception("Failed to send OTP email via Brevo")
+            pending_registrations.pop(email, None)
             return render_template(
                 "register.html",
-                error="Failed to send verification email. Please check if the email address is valid or try again later."
+                error="Failed to send OTP email. Please check the email address or try again."
             )
 
-        return render_template(
-            "login.html",
-            error="Account created! Please check your email and click the verification link before logging in."
-        )
+        # Store email in session to redirect to OTP page
+        session['pending_email'] = email
+        return redirect(url_for('verify_otp'))
 
     return render_template("register.html")
 
-@app.route("/verify/<token>")
-def verify_email(token):
-    email = verify_email_token(token)
-    if not email:
-        return render_template("login.html", error="Verification link is invalid or has expired.")
+@app.route("/verify_otp", methods=["GET", "POST"])
+def verify_otp():
+    email = session.get('pending_email')
+    if not email or email not in pending_registrations:
+        return redirect(url_for('register'))
 
-    with sqlite3.connect('users.db') as conn:
-        user = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
-        if not user:
-            return render_template("login.html", error="Account not found.")
-        conn.execute("UPDATE users SET is_verified = 1 WHERE email = ?", (email,))
+    pending = pending_registrations[email]
 
-    return render_template("login.html", error="Email verified successfully! You can now log in.")
+    if __import__("time").time() > pending["expires_at"]:
+        pending_registrations.pop(email, None)
+        session.pop('pending_email', None)
+        return render_template("register.html", error="OTP has expired. Please register again.")
+
+    if request.method == "POST":
+        entered = request.form.get("otp", "").strip()
+        if entered != pending["otp"]:
+            return render_template("verify_otp.html", email=email, error="Incorrect OTP. Please try again.")
+
+        # OTP correct -> insert user into DB now
+        try:
+            with sqlite3.connect('users.db') as conn:
+                conn.execute(
+                    "INSERT INTO users (username, email, password, is_verified) VALUES (?, ?, ?, 1)",
+                    (pending["username"], email, pending["password_hash"])
+                )
+        except sqlite3.IntegrityError:
+            pending_registrations.pop(email, None)
+            session.pop('pending_email', None)
+            return render_template("register.html", error="Username or Email already exists.")
+
+        # Clean up
+        pending_registrations.pop(email, None)
+        session.pop('pending_email', None)
+
+        return render_template("login.html", error="Account verified and registered successfully! You can now log in.")
+
+    return render_template("verify_otp.html", email=email)
+
+@app.route("/resend_otp")
+def resend_otp():
+    email = session.get('pending_email')
+    if not email or email not in pending_registrations:
+        return redirect(url_for('register'))
+
+    pending = pending_registrations[email]
+    new_otp = str(random.randint(100000, 999999))
+    pending["otp"] = new_otp
+    pending["expires_at"] = __import__("time").time() + 600
+
+    body = f"""Hello {pending['username']},
+
+Your new verification code is:
+
+{new_otp}
+
+This code expires in 10 minutes.
+"""
+    try:
+        send_email_via_brevo(email, 'DevSecOps Gate - New OTP Code', body)
+        return render_template("verify_otp.html", email=email, error="A new OTP has been sent to your email.")
+    except Exception:
+        app.logger.exception("Failed to resend OTP")
+        return render_template("verify_otp.html", email=email, error="Failed to resend OTP. Try again later.")
+
+# ==========================================
+#             LOGIN / LOGOUT / RESET
+# ==========================================
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -253,12 +270,6 @@ def login():
             ).fetchone()
 
         if user_data and check_password_hash(user_data[3], password):
-            is_verified = user_data[4] if len(user_data) > 4 else 1
-            if is_verified == 0:
-                return render_template(
-                    "login.html",
-                    error="Please verify your email address before logging in. Check your inbox."
-                )
             login_user(User(id=user_data[0], username=user_data[1]))
             return redirect(url_for('index'))
         return render_template("login.html", error="Invalid credentials. Access Denied.")
@@ -274,62 +285,70 @@ def logout():
 @app.route("/forgot_password", methods=["GET", "POST"])
 def forgot_password():
     if request.method == "POST":
-        email = request.form.get("email")
-
+        email = request.form.get("email", "").strip()
         with sqlite3.connect('users.db') as conn:
-            user = conn.execute(
-                "SELECT * FROM users WHERE email = ?", (email,)
-            ).fetchone()
+            user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
 
         if user:
-            token = generate_reset_token(email, user[3])
-            reset_url = url_for('reset_password', token=token, _external=True)
+            # Generate 6-digit reset OTP
+            otp_code = str(random.randint(100000, 999999))
+            pending_registrations[f"reset:{email}"] = {
+                "email": email,
+                "otp": otp_code,
+                "expires_at": __import__("time").time() + 600
+            }
+            body = f"""Hello {user[1]},
 
-            body = f'''Hello {user[1]},
+Your password reset code is:
 
-You requested a password reset for your DevSecOps Gate account.
-Click the link below to reset your password. This link expires in 1 hour.
+{otp_code}
 
-{reset_url}
-
-If you did not request this, please ignore this email.
-'''
+This code expires in 10 minutes.
+"""
             try:
-                send_email_via_brevo(email, 'DevSecOps Gate - Password Reset', body)
+                send_email_via_brevo(email, 'DevSecOps Gate - Password Reset OTP', body)
             except Exception:
-                app.logger.exception("Failed to send password reset email via Brevo")
+                app.logger.exception("Failed to send reset OTP")
+            session['reset_email'] = email
 
-        return render_template("forgot.html", message="If this email is registered, a reset link has been sent.")
+        return render_template("forgot.html", message="If this email is registered, a reset code has been sent.")
 
     return render_template("forgot.html")
 
-@app.route("/reset_password/<token>", methods=["GET", "POST"])
-def reset_password(token):
-    result = verify_reset_token(token)
-    if not result:
-        return render_template("forgot.html", message="The reset link is invalid or has expired.")
+@app.route("/reset_password_otp", methods=["GET", "POST"])
+def reset_password_otp():
+    email = session.get('reset_email')
+    key = f"reset:{email}"
+    if not email or key not in pending_registrations:
+        return redirect(url_for('forgot_password'))
 
-    email, pw_snippet = result
-
-    with sqlite3.connect('users.db') as conn:
-        user = conn.execute("SELECT password FROM users WHERE email = ?", (email,)).fetchone()
-    if not user or user[0][-12:] != pw_snippet:
-        return render_template("forgot.html", message="The reset link is invalid or has expired.")
+    pending = pending_registrations[key]
+    if __import__("time").time() > pending["expires_at"]:
+        pending_registrations.pop(key, None)
+        return render_template("forgot.html", message="Reset code expired. Please request again.")
 
     if request.method == "POST":
-        new_password = request.form.get("password")
-        hashed = generate_password_hash(new_password)
+        entered = request.form.get("otp", "").strip()
+        new_password = request.form.get("password", "")
+        if entered != pending["otp"]:
+            return render_template("reset_password_otp.html", error="Incorrect OTP.")
+        if not new_password:
+            return render_template("reset_password_otp.html", error="Password cannot be empty.")
 
+        hashed = generate_password_hash(new_password)
         with sqlite3.connect('users.db') as conn:
             conn.execute("UPDATE users SET password = ? WHERE email = ?", (hashed, email))
 
-        return redirect(url_for('login'))
+        pending_registrations.pop(key, None)
+        session.pop('reset_email', None)
+        return render_template("login.html", error="Password reset successful! You can now log in.")
 
-    return render_template("reset_password.html", token=token)
+    return render_template("reset_password_otp.html")
 
 # ==========================================
-#        API KEY DECORATOR
+#        API KEY & SCANNING
 # ==========================================
+
 def require_api_key(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
@@ -339,9 +358,6 @@ def require_api_key(f):
         return f(*args, **kwargs)
     return wrapper
 
-# ==========================================
-#           SCANNING LOGIC
-# ==========================================
 def format_response(findings):
     blocking = {"HIGH", "CRITICAL"}
     blocked = any(f.get("severity") in blocking for f in findings)
@@ -374,10 +390,7 @@ def run_scans(filepath):
             target = filepath
 
         try:
-            proc = subprocess.run(
-                ["bandit", "-f", "json", "-q", target],
-                capture_output=True, text=True, timeout=60
-            )
+            proc = subprocess.run(["bandit", "-f", "json", "-q", target], capture_output=True, text=True, timeout=60)
             if proc.stdout:
                 for issue in json.loads(proc.stdout).get("results", []):
                     findings.append({
@@ -391,10 +404,7 @@ def run_scans(filepath):
             app.logger.exception("bandit failed")
 
         try:
-            proc = subprocess.run(
-                ["detect-secrets", "scan", target, "--all-files"],
-                capture_output=True, text=True, timeout=60
-            )
+            proc = subprocess.run(["detect-secrets", "scan", target, "--all-files"], capture_output=True, text=True, timeout=60)
             if proc.stdout:
                 for fpath, secrets in json.loads(proc.stdout).get("results", {}).items():
                     for s in secrets:
@@ -419,10 +429,7 @@ def run_scans(filepath):
 
         if req_path and os.path.exists(req_path):
             try:
-                proc = subprocess.run(
-                    ["pip-audit", "-r", req_path, "-f", "json"],
-                    capture_output=True, text=True, timeout=120
-                )
+                proc = subprocess.run(["pip-audit", "-r", req_path, "-f", "json"], capture_output=True, text=True, timeout=120)
                 if proc.stdout:
                     for vuln in json.loads(proc.stdout):
                         findings.append({
@@ -442,6 +449,7 @@ def run_scans(filepath):
 # ==========================================
 #       WEB & API ROUTES
 # ==========================================
+
 @app.route("/")
 @login_required
 def index():
@@ -464,11 +472,9 @@ def scan_ui():
     f = request.files['file']
     if f.filename == '':
         return jsonify(error="Empty filename"), 400
-
     ext = _check_ext(f.filename)
     if not ext:
         return jsonify(error="File type not allowed"), 400
-
     safe_name = secure_filename(f.filename) or f"upload{ext}"
     filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}_{safe_name}")
     try:
@@ -508,38 +514,21 @@ def scan_url():
     temp_html = None
     try:
         response = requests.get(url, timeout=10, allow_redirects=False)
-
         if url.startswith("http://"):
-            findings.append({
-                "tool": "url-scanner",
-                "severity": "HIGH",
-                "type": "Insecure Protocol",
-                "detail": "Website uses HTTP instead of HTTPS",
-            })
-
+            findings.append({"tool": "url-scanner", "severity": "HIGH", "type": "Insecure Protocol", "detail": "Website uses HTTP instead of HTTPS"})
         temp_html = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}.html")
         with open(temp_html, "w", encoding="utf-8") as fh:
             fh.write(response.text)
-
-        proc = subprocess.run(
-            ["detect-secrets", "scan", temp_html, "--all-files"],
-            capture_output=True, text=True
-        )
+        proc = subprocess.run(["detect-secrets", "scan", temp_html, "--all-files"], capture_output=True, text=True)
         if proc.stdout:
             for fpath, secrets in json.loads(proc.stdout).get("results", {}).items():
                 for s in secrets:
-                    findings.append({
-                        "tool": "detect-secrets",
-                        "severity": "HIGH",
-                        "type": s.get("type", "Secret"),
-                        "detail": "Potential secret found in website source",
-                    })
+                    findings.append({"tool": "detect-secrets", "severity": "HIGH", "type": s.get("type", "Secret"), "detail": "Potential secret found in website source"})
     except Exception as e:
         return jsonify(error=f"Failed to reach URL: {str(e)}"), 400
     finally:
         if temp_html and os.path.exists(temp_html):
             os.remove(temp_html)
-
     return format_response(findings)
 
 @app.route("/api/scan/apk", methods=["POST"])
@@ -550,31 +539,14 @@ def scan_apk():
     f = request.files['file']
     if not f.filename.endswith(".apk"):
         return jsonify(error="File must be an .apk"), 400
-
     findings = []
     content = f.read()
-
     if b"firebase" in content.lower() and b"api_key" in content.lower():
-        findings.append({
-            "tool": "apk-scanner",
-            "severity": "HIGH",
-            "type": "Hardcoded Key",
-            "detail": "Found hardcoded Firebase API key.",
-        })
+        findings.append({"tool": "apk-scanner", "severity": "HIGH", "type": "Hardcoded Key", "detail": "Found hardcoded Firebase API key."})
     if b"http://" in content.lower():
-        findings.append({
-            "tool": "apk-scanner",
-            "severity": "MEDIUM",
-            "type": "Cleartext Traffic",
-            "detail": "App allows HTTP traffic.",
-        })
+        findings.append({"tool": "apk-scanner", "severity": "MEDIUM", "type": "Cleartext Traffic", "detail": "App allows HTTP traffic."})
     if len(findings) == 0:
-        findings.append({
-            "tool": "apk-scanner",
-            "severity": "LOW",
-            "type": "Static Analysis",
-            "detail": "Basic string analysis complete.",
-        })
+        findings.append({"tool": "apk-scanner", "severity": "LOW", "type": "Static Analysis", "detail": "Basic string analysis complete."})
     return format_response(findings)
 
 @app.route("/api/scan", methods=["POST"])
@@ -585,11 +557,9 @@ def scan_api():
     f = request.files['file']
     if f.filename == '':
         return jsonify(error="Empty filename"), 400
-
     ext = _check_ext(f.filename)
     if not ext:
         return jsonify(error="File type not allowed"), 400
-
     safe_name = secure_filename(f.filename) or "upload.py"
     filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex}_{safe_name}")
     try:
