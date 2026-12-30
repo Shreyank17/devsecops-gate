@@ -9,4 +9,5 @@ requests
 gunicorn
 bandit
 detect-secrets
-pip-audit
+pip-audit"email-validator" 
+"disposable-email-domains" 
