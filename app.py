@@ -28,7 +28,7 @@ load_dotenv()
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
 
-# ---------- Secrets (auto-fallback so server never crashes with 500) ----------
+# ---------- Secrets (safe fallback so app starts even if env missing) ----------
 SECRET_KEY = os.environ.get("FLASK_SECRET_KEY") or "devsecops-gate-secret-key-fallback-999"
 app.config['SECRET_KEY'] = SECRET_KEY
 
@@ -41,7 +41,7 @@ app.config.update(
     SESSION_COOKIE_SECURE=os.environ.get("FLASK_ENV") == "production",
 )
 
-# ---------- Email (Sender Configuration) ----------
+# ---------- Flask-Mail config (kept for compatibility, not used for sending) ----------
 app.config['MAIL_SERVER'] = 'smtp.gmail.com'
 app.config['MAIL_PORT'] = 587
 app.config['MAIL_USE_TLS'] = True
@@ -49,6 +49,30 @@ app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME')
 app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
 app.config['MAIL_DEFAULT_SENDER'] = os.environ.get('MAIL_USERNAME')
 mail = Mail(app)
+
+# ---------- Brevo HTTP API Email Sender (works on Render free tier) ----------
+def send_email_via_brevo(to_email, subject, body):
+    api_key = os.environ.get("BREVO_API_KEY")
+    sender_email = os.environ.get("MAIL_USERNAME")
+    if not api_key or not sender_email:
+        raise RuntimeError("Brevo email not configured: set BREVO_API_KEY and MAIL_USERNAME")
+
+    resp = requests.post(
+        "https://api.brevo.com/v3/smtp/email",
+        headers={
+            "api-key": api_key,
+            "Content-Type": "application/json"
+        },
+        json={
+            "sender": {"email": sender_email, "name": "DevSecOps Gate"},
+            "to": [{"email": to_email}],
+            "subject": subject,
+            "textContent": body
+        },
+        timeout=15
+    )
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(f"Brevo API error {resp.status_code}: {resp.text}")
 
 # ---------- Rate limit & CSRF ----------
 limiter = Limiter(get_remote_address, app=app, default_limits=["60 per minute"])
@@ -74,12 +98,10 @@ def init_db():
                 is_verified INTEGER DEFAULT 0
             )
         ''')
-        # Auto-add is_verified column if upgrading old db
         try:
             conn.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 0")
         except sqlite3.OperationalError:
             pass
-        # Mark any existing users as verified so old accounts aren't locked out
         try:
             conn.execute("UPDATE users SET is_verified = 1 WHERE is_verified IS NULL")
         except Exception:
@@ -174,12 +196,11 @@ def register():
                 (username, email, hashed_password)
             )
 
-        # LAYER 3: Send verification link to ANY valid email provider
+        # LAYER 3: Send verification link via Brevo HTTP API
         token = generate_verify_token(email)
         verify_url = url_for('verify_email', token=token, _external=True)
 
-        msg = Message('DevSecOps Gate - Verify Your Email', recipients=[email])
-        msg.body = f'''Hello {username},
+        body = f'''Hello {username},
 
 Please verify your email address by clicking the link below:
 
@@ -189,14 +210,14 @@ This link expires in 24 hours.
 If you did not create this account, ignore this email.
 '''
         try:
-            mail.send(msg)
+            send_email_via_brevo(email, 'DevSecOps Gate - Verify Your Email', body)
         except Exception:
-            app.logger.exception("Failed to send verification email")
+            app.logger.exception("Failed to send verification email via Brevo")
             with sqlite3.connect('users.db') as conn:
                 conn.execute("DELETE FROM users WHERE email = ?", (email,))
             return render_template(
                 "register.html",
-                error="This email address appears to be invalid or non-existent. Please use a real email."
+                error="Failed to send verification email. Please check if the email address is valid or try again later."
             )
 
         return render_template(
@@ -232,7 +253,6 @@ def login():
             ).fetchone()
 
         if user_data and check_password_hash(user_data[3], password):
-            # Safe check for is_verified
             is_verified = user_data[4] if len(user_data) > 4 else 1
             if is_verified == 0:
                 return render_template(
@@ -265,8 +285,7 @@ def forgot_password():
             token = generate_reset_token(email, user[3])
             reset_url = url_for('reset_password', token=token, _external=True)
 
-            msg = Message('DevSecOps Gate - Password Reset', recipients=[email])
-            msg.body = f'''Hello {user[1]},
+            body = f'''Hello {user[1]},
 
 You requested a password reset for your DevSecOps Gate account.
 Click the link below to reset your password. This link expires in 1 hour.
@@ -276,9 +295,9 @@ Click the link below to reset your password. This link expires in 1 hour.
 If you did not request this, please ignore this email.
 '''
             try:
-                mail.send(msg)
+                send_email_via_brevo(email, 'DevSecOps Gate - Password Reset', body)
             except Exception:
-                app.logger.exception("Failed to send password reset email")
+                app.logger.exception("Failed to send password reset email via Brevo")
 
         return render_template("forgot.html", message="If this email is registered, a reset link has been sent.")
 
