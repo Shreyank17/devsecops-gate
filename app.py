@@ -55,7 +55,6 @@ if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL must be set in environment variables")
 
 def get_conn():
-    # Render Internal Database URL does not require SSL, but sslmode='prefer' works for both internal & external
     return psycopg2.connect(DATABASE_URL, sslmode='prefer')
 
 def init_db():
@@ -82,6 +81,18 @@ def init_db():
         conn.commit()
 
 init_db()
+
+# ---------- Login Manager (must be defined before @user_loader) ----------
+login_manager = LoginManager()
+login_manager.init_app(app)
+login_manager.login_view = 'login'
+login_manager.session_protection = "strong"
+
+# ---------- Rate limit & CSRF ----------
+limiter = Limiter(get_remote_address, app=app, default_limits=["60 per minute"])
+csrf = CSRFProtect(app)
+
+logging.basicConfig(level=logging.INFO)
 
 class User(UserMixin):
     def __init__(self, id, username):
@@ -128,18 +139,6 @@ def send_email_via_brevo(to_email, subject, body):
     except Exception:
         app.logger.exception("Brevo request failed")
         return None
-
-# ---------- Rate limit & CSRF ----------
-limiter = Limiter(get_remote_address, app=app, default_limits=["60 per minute"])
-csrf = CSRFProtect(app)
-
-# ---------- Login Manager ----------
-login_manager = LoginManager()
-login_manager.init_app(app)
-login_manager.login_view = 'login'
-login_manager.session_protection = "strong"
-
-logging.basicConfig(level=logging.INFO)
 
 # ==========================================
 #         REGISTRATION WITH OTP
