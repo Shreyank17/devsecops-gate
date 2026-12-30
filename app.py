@@ -1,7 +1,7 @@
 from flask import Flask, request, jsonify, render_template, redirect, url_for, session
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
-import os, uuid, subprocess, json, sqlite3, random
+import os, uuid, subprocess, json, sqlite3, random, time, smtplib, dns.resolver
 from functools import wraps
 import hmac
 import ipaddress
@@ -39,13 +39,52 @@ app.config.update(
     SESSION_COOKIE_SECURE=os.environ.get("FLASK_ENV") == "production",
 )
 
-# ---------- Mail (kept for init compatibility) ----------
+# ---------- Mail init ----------
 app.config['MAIL_SERVER'] = 'smtp.gmail.com'
 app.config['MAIL_PORT'] = 587
 app.config['MAIL_USE_TLS'] = True
 app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME')
 app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
 mail = Mail(app)
+
+# ---------- Live Mailbox Verification (RCPT TO check) ----------
+def verify_mailbox_exists(email: str) -> bool:
+    """
+    Checks if the specific mailbox exists on the recipient's mail server
+    using SMTP RCPT TO. Works for Gmail, Outlook, Yahoo, college/company domains, etc.
+    Returns True if mailbox exists or inconclusive (greylisted/blocked),
+    Returns False ONLY if the mail server explicitly says mailbox does not exist (550/551/552/553).
+    """
+    domain = email.rsplit("@", 1)[-1].lower()
+    try:
+        mx_records = dns.resolver.resolve(domain, 'MX')
+        mx_hosts = sorted(mx_records, key=lambda r: r.preference)
+        if not mx_hosts:
+            return False
+        mx_host = str(mx_hosts[0].exchange).rstrip('.')
+    except Exception:
+        return False
+
+    try:
+        with smtplib.SMTP(timeout=8) as smtp:
+            smtp.connect(mx_host, 25)
+            smtp.helo("devsecops-gate.onrender.com")
+            smtp.mail("verify@devsecops-gate.onrender.com")
+            code, resp = smtp.rcpt(email)
+            resp_text = resp.decode(errors="ignore").lower() if isinstance(resp, bytes) else str(resp).lower()
+            # 250 / 251 means mailbox accepted
+            if code in (250, 251):
+                return True
+            # 550 / 551 / 552 / 553 = user unknown / mailbox does not exist
+            if code in (550, 551, 552, 553):
+                return False
+            # Other codes (e.g. 450 greylisting or 421 rate limit) -> don't block valid users
+            return True
+    except Exception:
+        # If port 25 is blocked or timed out, don't falsely reject a real email;
+        # OTP step + browser verification still protects the app.
+        app.logger.warning(f"RCPT check inconclusive for {email}")
+        return True
 
 # ---------- Brevo HTTP API Sender ----------
 def send_email_via_brevo(to_email, subject, body):
@@ -112,8 +151,8 @@ UPLOAD_DIR = os.path.join(app.root_path, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 ALLOWED_EXT = {".py", ".txt", ".zip"}
 
-# ---------- In-memory pending OTP store ----------
-# key: email -> {username, password_hash, otp, expires_at}
+# ---------- Pending OTP Store ----------
+# email -> {username, password_hash, otp, expires_at}
 pending_registrations = {}
 
 # ==========================================
@@ -130,24 +169,31 @@ def register():
         if not username or not email or not password:
             return render_template("register.html", error="All fields are required.")
 
-        # LAYER 1: Format + MX record check
+        # LAYER 1: Format + MX deliverability check (works for ALL email providers)
         try:
             email_info = validate_email(email, check_deliverability=True)
             email = email_info.normalized
-        except EmailNotValidError as e:
-            return render_template("register.html", error=str(e))
+        except EmailNotValidError:
+            return render_template("register.html", error="Invalid email. Please enter a valid email address.")
         except Exception:
-            return render_template("register.html", error="Invalid email address or domain cannot receive emails.")
+            return render_template("register.html", error="Invalid email. Please enter a valid email address.")
 
         # LAYER 2: Disposable domain check
         domain = email.rsplit("@", 1)[-1].lower()
         if domain in blocklist:
             return render_template(
                 "register.html",
-                error="Disposable email addresses are not allowed. Please use a permanent email."
+                error="Disposable email addresses are not allowed. Please enter a valid permanent email."
             )
 
-        # Check if username/email already registered in DB
+        # LAYER 3: Live mailbox check (rejects non-existent mailboxes like gvsdgvh@gmail.com)
+        if not verify_mailbox_exists(email):
+            return render_template(
+                "register.html",
+                error="Invalid email. This email address does not exist. Please enter a valid email."
+            )
+
+        # Check if username/email already registered
         with sqlite3.connect('users.db') as conn:
             existing = conn.execute(
                 "SELECT * FROM users WHERE username = ? OR email = ?",
@@ -162,10 +208,10 @@ def register():
             "username": username,
             "password_hash": generate_password_hash(password),
             "otp": otp_code,
-            "expires_at": __import__("time").time() + 600  # 10 minutes
+            "expires_at": time.time() + 600
         }
 
-        # Send OTP via Brevo
+        # LAYER 4: Send OTP via Brevo
         body = f"""Hello {username},
 
 Your verification code for DevSecOps Gate registration is:
@@ -181,10 +227,9 @@ This code expires in 10 minutes. If you did not request this, ignore this email.
             pending_registrations.pop(email, None)
             return render_template(
                 "register.html",
-                error="Failed to send OTP email. Please check the email address or try again."
+                error="Invalid email or unable to deliver verification email. Please enter a valid email."
             )
 
-        # Store email in session to redirect to OTP page
         session['pending_email'] = email
         return redirect(url_for('verify_otp'))
 
@@ -198,7 +243,7 @@ def verify_otp():
 
     pending = pending_registrations[email]
 
-    if __import__("time").time() > pending["expires_at"]:
+    if time.time() > pending["expires_at"]:
         pending_registrations.pop(email, None)
         session.pop('pending_email', None)
         return render_template("register.html", error="OTP has expired. Please register again.")
@@ -220,7 +265,6 @@ def verify_otp():
             session.pop('pending_email', None)
             return render_template("register.html", error="Username or Email already exists.")
 
-        # Clean up
         pending_registrations.pop(email, None)
         session.pop('pending_email', None)
 
@@ -237,7 +281,7 @@ def resend_otp():
     pending = pending_registrations[email]
     new_otp = str(random.randint(100000, 999999))
     pending["otp"] = new_otp
-    pending["expires_at"] = __import__("time").time() + 600
+    pending["expires_at"] = time.time() + 600
 
     body = f"""Hello {pending['username']},
 
@@ -290,12 +334,11 @@ def forgot_password():
             user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
 
         if user:
-            # Generate 6-digit reset OTP
             otp_code = str(random.randint(100000, 999999))
             pending_registrations[f"reset:{email}"] = {
                 "email": email,
                 "otp": otp_code,
-                "expires_at": __import__("time").time() + 600
+                "expires_at": time.time() + 600
             }
             body = f"""Hello {user[1]},
 
@@ -323,7 +366,7 @@ def reset_password_otp():
         return redirect(url_for('forgot_password'))
 
     pending = pending_registrations[key]
-    if __import__("time").time() > pending["expires_at"]:
+    if time.time() > pending["expires_at"]:
         pending_registrations.pop(key, None)
         return render_template("forgot.html", message="Reset code expired. Please request again.")
 
