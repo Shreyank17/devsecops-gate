@@ -82,7 +82,7 @@ def init_db():
 
 init_db()
 
-# ---------- Login Manager (defined BEFORE @user_loader) ----------
+# ---------- Login Manager (MUST be defined before @user_loader) ----------
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
@@ -335,21 +335,26 @@ def forgot_password():
                 cur.execute("SELECT * FROM users WHERE email = %s", (email,))
                 user = cur.fetchone()
 
-        if user:
-            otp_code = str(random.randint(100000, 999999))
-            key = f"reset:{email}"
-            with get_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO pending_otps (email, username, password_hash, otp, expires_at) "
-                        "VALUES (%s, %s, %s, %s, %s) "
-                        "ON CONFLICT (email) DO UPDATE SET "
-                        "otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
-                        (key, user["username"], "", otp_code, time.time() + 600)
-                    )
-                conn.commit()
+        if not user:
+            return render_template(
+                "forgot.html",
+                message="Email not registered. Please enter a registered email address."
+            )
 
-            body = f"""Hello {user['username']},
+        otp_code = str(random.randint(100000, 999999))
+        key = f"reset:{email}"
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO pending_otps (email, username, password_hash, otp, expires_at) "
+                    "VALUES (%s, %s, %s, %s, %s) "
+                    "ON CONFLICT (email) DO UPDATE SET "
+                    "otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
+                    (key, user["username"], "", otp_code, time.time() + 600)
+                )
+            conn.commit()
+
+        body = f"""Hello {user['username']},
 
 Your password reset code is:
 
@@ -357,12 +362,9 @@ Your password reset code is:
 
 This code expires in 10 minutes.
 """
-            send_email_via_brevo(email, 'DevSecOps Gate - Password Reset OTP', body)
-            session['reset_email'] = email
-            return redirect(url_for('reset_password_otp'))
-
-        # Non-registered email -> same generic message (anti-enumeration)
-        return render_template("forgot.html", message="If this email is registered, a reset code has been sent.")
+        send_email_via_brevo(email, 'DevSecOps Gate - Password Reset OTP', body)
+        session['reset_email'] = email
+        return redirect(url_for('reset_password_otp'))
 
     return render_template("forgot.html")
 

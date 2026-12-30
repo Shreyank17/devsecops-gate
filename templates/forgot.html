@@ -21,16 +21,16 @@
 <body>
   <div class="login-box">
     <h2>🔑 RESET PASSWORD</h2>
-    
+
     {% if message %}
       <div class="message">{{ message }}</div>
-    {% else %}
-      <form method="POST" action="/forgot_password">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <input type="email" name="email" placeholder="Enter your registered email" required>
-        <button type="submit">SEND RESET LINK</button>
-      </form>
     {% endif %}
+
+    <form method="POST" action="/forgot_password">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="email" name="email" placeholder="Enter your registered email" required>
+      <button type="submit">SEND RESET LINK_</button>
+    </form>
 
     <div class="link">
       <a href="/login">Back to Login</a>
