@@ -82,7 +82,7 @@ def init_db():
 
 init_db()
 
-# ---------- Login Manager (must be defined before @user_loader) ----------
+# ---------- Login Manager (defined BEFORE @user_loader) ----------
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
@@ -337,6 +337,7 @@ def forgot_password():
 
         if user:
             otp_code = str(random.randint(100000, 999999))
+            key = f"reset:{email}"
             with get_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -344,7 +345,7 @@ def forgot_password():
                         "VALUES (%s, %s, %s, %s, %s) "
                         "ON CONFLICT (email) DO UPDATE SET "
                         "otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at",
-                        (f"reset:{email}", user["username"], "", otp_code, time.time() + 600)
+                        (key, user["username"], "", otp_code, time.time() + 600)
                     )
                 conn.commit()
 
@@ -358,7 +359,9 @@ This code expires in 10 minutes.
 """
             send_email_via_brevo(email, 'DevSecOps Gate - Password Reset OTP', body)
             session['reset_email'] = email
+            return redirect(url_for('reset_password_otp'))
 
+        # Non-registered email -> same generic message (anti-enumeration)
         return render_template("forgot.html", message="If this email is registered, a reset code has been sent.")
 
     return render_template("forgot.html")
@@ -367,7 +370,7 @@ This code expires in 10 minutes.
 def reset_password_otp():
     email = session.get('reset_email')
     if not email:
-        return redirect(url_for('forgot_password'))
+        return render_template("forgot.html", message="Please request a password reset first.")
 
     key = f"reset:{email}"
     with get_conn() as conn:
@@ -376,22 +379,23 @@ def reset_password_otp():
             pending = cur.fetchone()
 
     if not pending:
-        return redirect(url_for('forgot_password'))
+        return render_template("forgot.html", message="Reset code expired or not found. Please request again.")
 
     if time.time() > pending["expires_at"]:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM pending_otps WHERE email = %s", (key,))
             conn.commit()
+        session.pop('reset_email', None)
         return render_template("forgot.html", message="Reset code expired. Please request again.")
 
     if request.method == "POST":
         entered = request.form.get("otp", "").strip()
         new_password = request.form.get("password", "")
         if entered != pending["otp"]:
-            return render_template("reset_password_otp.html", error="Incorrect OTP.")
+            return render_template("reset_password_otp.html", email=email, error="Incorrect OTP.")
         if not new_password:
-            return render_template("reset_password_otp.html", error="Password cannot be empty.")
+            return render_template("reset_password_otp.html", email=email, error="Password cannot be empty.")
 
         hashed = generate_password_hash(new_password)
         with get_conn() as conn:
@@ -403,7 +407,7 @@ def reset_password_otp():
         session.pop('reset_email', None)
         return render_template("login.html", error="Password reset successful! You can now log in.")
 
-    return render_template("reset_password_otp.html")
+    return render_template("reset_password_otp.html", email=email)
 
 # ==========================================
 #        API KEY & SCANNING
