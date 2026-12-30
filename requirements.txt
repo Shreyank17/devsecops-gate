@@ -10,5 +10,5 @@ gunicorn
 bandit
 detect-secrets
 pip-audit
-email-validator 
-disposable-email-domains 
+email-validator
+disposable-email-domains

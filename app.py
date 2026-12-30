@@ -1,8 +1,6 @@
 from flask import Flask, request, jsonify, render_template, redirect, url_for
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
-from email_validator import validate_email, EmailNotValidError
-from disposable_email_domains import blocklist
 import os, uuid, subprocess, json, sqlite3
 from functools import wraps
 import hmac
@@ -22,6 +20,8 @@ from dotenv import load_dotenv
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from flask_mail import Mail, Message
 from flask_wtf.csrf import CSRFProtect
+from email_validator import validate_email, EmailNotValidError
+from disposable_email_domains import blocklist
 
 load_dotenv()
 
@@ -31,12 +31,12 @@ app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
 # ---------- Secrets (fail loudly if missing) ----------
 SECRET_KEY = os.environ.get("FLASK_SECRET_KEY")
 if not SECRET_KEY:
-    raise RuntimeError("FLASK_SECRET_KEY must be set in .env")
+    raise RuntimeError("FLASK_SECRET_KEY must be set in environment variables")
 app.config['SECRET_KEY'] = SECRET_KEY
 
 API_KEY = os.environ.get("GATE_API_KEY")
 if not API_KEY:
-    raise RuntimeError("GATE_API_KEY must be set in .env")
+    raise RuntimeError("GATE_API_KEY must be set in environment variables")
 
 # ---------- Harden cookies ----------
 app.config.update(
@@ -45,7 +45,7 @@ app.config.update(
     SESSION_COOKIE_SECURE=os.environ.get("FLASK_ENV") == "production",
 )
 
-# ---------- Email ----------
+# ---------- Email (Sender Configuration) ----------
 app.config['MAIL_SERVER'] = 'smtp.gmail.com'
 app.config['MAIL_PORT'] = 587
 app.config['MAIL_USE_TLS'] = True
@@ -53,22 +53,19 @@ app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME')
 app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
 mail = Mail(app)
 
-# ---------- Rate limit ----------
+# ---------- Rate limit & CSRF ----------
 limiter = Limiter(get_remote_address, app=app, default_limits=["60 per minute"])
-
-# ---------- CSRF ----------
 csrf = CSRFProtect(app)
 
-# ---------- Login ----------
+# ---------- Login Manager ----------
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
 login_manager.session_protection = "strong"
 
-# ---------- Logging ----------
 logging.basicConfig(level=logging.INFO)
 
-# ---------- Database ----------
+# ---------- Database Setup ----------
 def init_db():
     with sqlite3.connect('users.db') as conn:
         conn.execute('''
@@ -76,9 +73,14 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT UNIQUE NOT NULL,
                 email TEXT UNIQUE NOT NULL,
-                password TEXT NOT NULL
+                password TEXT NOT NULL,
+                is_verified INTEGER DEFAULT 0
             )
         ''')
+        try:
+            conn.execute("ALTER TABLE users ADD COLUMN is_verified INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
 
 init_db()
 
@@ -97,9 +99,9 @@ def load_user(user_id):
 
 UPLOAD_DIR = os.path.join(app.root_path, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
-ALLOWED_EXT = {".py", ".txt", ".zip"}  # .apk handled separately
+ALLOWED_EXT = {".py", ".txt", ".zip"}
 
-# ---------- Reset tokens ----------
+# ---------- Token Serializers ----------
 serializer = URLSafeTimedSerializer(app.config['SECRET_KEY'])
 
 def generate_reset_token(email, password_hash):
@@ -112,6 +114,15 @@ def verify_reset_token(token, expiration=3600):
     try:
         data = serializer.loads(token, salt='password-reset-salt', max_age=expiration)
         return data["email"], data["pw"]
+    except Exception:
+        return None
+
+def generate_verify_token(email):
+    return serializer.dumps(email, salt='email-verify-salt')
+
+def verify_email_token(token, expiration=86400):
+    try:
+        return serializer.loads(token, salt='email-verify-salt', max_age=expiration)
     except Exception:
         return None
 
@@ -129,14 +140,14 @@ def register():
         if not username or not email or not password:
             return render_template("register.html", error="All fields are required.")
 
-        # --- LAYER 1: Validate email format + deliverability (MX record check) ---
+        # LAYER 1: Format + MX deliverability validation
         try:
             email_info = validate_email(email, check_deliverability=True)
             email = email_info.normalized
         except EmailNotValidError as e:
             return render_template("register.html", error=str(e))
 
-        # --- LAYER 2: Block disposable email domains ---
+        # LAYER 2: Disposable domain blocking
         domain = email.rsplit("@", 1)[-1].lower()
         if domain in blocklist:
             return render_template(
@@ -154,13 +165,55 @@ def register():
 
             hashed_password = generate_password_hash(password)
             conn.execute(
-                "INSERT INTO users (username, email, password) VALUES (?, ?, ?)",
+                "INSERT INTO users (username, email, password, is_verified) VALUES (?, ?, ?, 0)",
                 (username, email, hashed_password)
             )
 
-        return redirect(url_for('login'))
+        # LAYER 3: Send verification link to ANY valid email provider
+        token = generate_verify_token(email)
+        verify_url = url_for('verify_email', token=token, _external=True)
+
+        msg = Message('DevSecOps Gate - Verify Your Email', recipients=[email])
+        msg.body = f'''Hello {username},
+
+Please verify your email address by clicking the link below:
+
+{verify_url}
+
+This link expires in 24 hours.
+If you did not create this account, ignore this email.
+'''
+        try:
+            mail.send(msg)
+        except Exception:
+            app.logger.exception("Failed to send verification email")
+            with sqlite3.connect('users.db') as conn:
+                conn.execute("DELETE FROM users WHERE email = ?", (email,))
+            return render_template(
+                "register.html",
+                error="This email address appears to be invalid or non-existent. Please use a real email."
+            )
+
+        return render_template(
+            "login.html",
+            error="Account created! Please check your email and click the verification link before logging in."
+        )
 
     return render_template("register.html")
+
+@app.route("/verify/<token>")
+def verify_email(token):
+    email = verify_email_token(token)
+    if not email:
+        return render_template("login.html", error="Verification link is invalid or has expired.")
+
+    with sqlite3.connect('users.db') as conn:
+        user = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+        if not user:
+            return render_template("login.html", error="Account not found.")
+        conn.execute("UPDATE users SET is_verified = 1 WHERE email = ?", (email,))
+
+    return render_template("login.html", error="Email verified successfully! You can now log in.")
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -174,6 +227,11 @@ def login():
             ).fetchone()
 
         if user_data and check_password_hash(user_data[3], password):
+            if len(user_data) < 5 or user_data[4] == 0:
+                return render_template(
+                    "login.html",
+                    error="Please verify your email address before logging in."
+                )
             login_user(User(id=user_data[0], username=user_data[1]))
             return redirect(url_for('index'))
         return render_template("login.html", error="Invalid credentials. Access Denied.")
@@ -227,11 +285,8 @@ def reset_password(token):
 
     email, pw_snippet = result
 
-    # Check token is still valid for current password
     with sqlite3.connect('users.db') as conn:
-        user = conn.execute(
-            "SELECT password FROM users WHERE email = ?", (email,)
-        ).fetchone()
+        user = conn.execute("SELECT password FROM users WHERE email = ?", (email,)).fetchone()
     if not user or user[0][-12:] != pw_snippet:
         return render_template("forgot.html", message="The reset link is invalid or has expired.")
 
@@ -240,9 +295,7 @@ def reset_password(token):
         hashed = generate_password_hash(new_password)
 
         with sqlite3.connect('users.db') as conn:
-            conn.execute(
-                "UPDATE users SET password = ? WHERE email = ?", (hashed, email)
-            )
+            conn.execute("UPDATE users SET password = ? WHERE email = ?", (hashed, email))
 
         return redirect(url_for('login'))
 
@@ -283,7 +336,6 @@ def run_scans(filepath):
     findings = []
     workdir = None
     try:
-        # If zip, extract into a temp dir and scan the contents
         if filepath.lower().endswith(".zip"):
             workdir = tempfile.mkdtemp(prefix="scan_")
             try:
@@ -295,7 +347,6 @@ def run_scans(filepath):
         else:
             target = filepath
 
-        # Bandit (Python code)
         try:
             proc = subprocess.run(
                 ["bandit", "-f", "json", "-q", target],
@@ -313,7 +364,6 @@ def run_scans(filepath):
         except Exception:
             app.logger.exception("bandit failed")
 
-        # detect-secrets
         try:
             proc = subprocess.run(
                 ["detect-secrets", "scan", target, "--all-files"],
@@ -332,7 +382,6 @@ def run_scans(filepath):
         except Exception:
             app.logger.exception("detect-secrets failed")
 
-        # pip-audit: find requirements.txt inside target
         req_path = None
         if os.path.isdir(target):
             for root, _, files in os.walk(target):
@@ -365,7 +414,7 @@ def run_scans(filepath):
             shutil.rmtree(workdir, ignore_errors=True)
 
 # ==========================================
-#       WEB ROUTES
+#       WEB & API ROUTES
 # ==========================================
 @app.route("/")
 @login_required
@@ -479,8 +528,6 @@ def scan_apk():
     findings = []
     content = f.read()
 
-    # NOTE: This is a basic static string check (stub).
-    # Real APK analysis requires unzipping classes.dex and AndroidManifest.xml.
     if b"firebase" in content.lower() and b"api_key" in content.lower():
         findings.append({
             "tool": "apk-scanner",
@@ -526,7 +573,6 @@ def scan_api():
         if os.path.exists(filepath):
             os.remove(filepath)
 
-# Exempt the JSON scan endpoints from CSRF (they're API, not browser forms)
 csrf.exempt(scan_ui)
 csrf.exempt(scan_url)
 csrf.exempt(scan_apk)
