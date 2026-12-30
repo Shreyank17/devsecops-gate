@@ -1,7 +1,7 @@
 from flask import Flask, request, jsonify, render_template, redirect, url_for, session
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
-import os, uuid, subprocess, json, sqlite3, random, time, smtplib, re
+import os, uuid, subprocess, json, sqlite3, random, time
 from functools import wraps
 import hmac
 import ipaddress
@@ -47,7 +47,7 @@ app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME')
 app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
 mail = Mail(app)
 
-# ---------- Brevo HTTP API Sender + Bounce Check ----------
+# ---------- Brevo HTTP API Sender ----------
 def send_email_via_brevo(to_email, subject, body):
     api_key = os.environ.get("BREVO_API_KEY")
     sender_email = os.environ.get("MAIL_USERNAME")
@@ -67,34 +67,72 @@ def send_email_via_brevo(to_email, subject, body):
     )
     if resp.status_code not in (200, 201):
         raise RuntimeError(f"Brevo API error {resp.status_code}: {resp.text}")
+    return resp.json()
 
-def check_brevo_email_bounced(email):
+def check_brevo_hard_bounce(email, message_id=None, retries=4):
     """
-    Checks Brevo transaction events for hard bounces / invalid email.
-    Returns True if Brevo recorded a hard_bounce or invalid event for this email recently.
+    Checks Brevo for a hard bounce / invalid email event within the last few minutes.
+    Uses official Brevo transactional events API with required startDate/endDate.
+    Returns True if a hard bounce is detected.
     """
     api_key = os.environ.get("BREVO_API_KEY")
     if not api_key:
         return False
-    try:
-        resp = requests.get(
-            "https://api.brevo.com/v3/smtp/statistics/events",
-            headers={"api-key": api_key},
-            params={"email": email, "event": "hard_bounces", "limit": 5},
-            timeout=10
-        )
-        if resp.status_code == 200:
-            events = resp.json().get("events", [])
-            now = time.time()
-            for ev in events:
-                # check event within last 60 seconds
-                ev_time = ev.get("date", "")
-                # Brevo returns ISO or timestamp; simple conservative check:
-                if ev.get("event") in ("hard_bounces", "invalid_email", "blocked"):
-                    return True
-    except Exception:
-        app.logger.warning("Brevo bounce check failed")
+
+    now = time.time()
+    # Brevo requires YYYY-MM-DD
+    today = time.strftime("%Y-%m-%d", time.gmtime(now))
+    yesterday = time.strftime("%Y-%m-%d", time.gmtime(now - 86400))
+
+    for attempt in range(retries):
+        time.sleep(0.5 if attempt == 0 else 1.2)
+        try:
+            # Check specific message status if we have messageId
+            if message_id:
+                r_msg = requests.get(
+                    f"https://api.brevo.com/v3/smtp/email/{message_id}",
+                    headers={"api-key": api_key},
+                    timeout=10
+                )
+                if r_msg.status_code == 200:
+                    info = r_msg.json()
+                    status = (info.get("status") or "").lower()
+                    if status in ("bounced", "hard_bounce", "invalid"):
+                        return True
+
+            # Also check statistics events for this email
+            r = requests.get(
+                "https://api.brevo.com/v3/smtp/statistics/events",
+                headers={"api-key": api_key},
+                params={
+                    "email": email,
+                    "startDate": yesterday,
+                    "endDate": today,
+                    "limit": 50
+                },
+                timeout=10
+            )
+            if r.status_code == 200:
+                events = r.json().get("events", [])
+                for ev in events:
+                    ev_type = (ev.get("event") or "").lower()
+                    if ev_type in ("hard_bounces", "hard_bounce", "invalid_email", "invalid"):
+                        return True
+        except Exception:
+            app.logger.exception("Brevo bounce check failed")
     return False
+
+# ---------- Brevo Webhook (handles delayed bounces) ----------
+@app.route("/brevo/webhook", methods=["POST"])
+def brevo_webhook():
+    data = request.get_json(silent=True) or {}
+    event = (data.get("event") or "").lower()
+    email = (data.get("email") or "").strip().lower()
+    if email and event in ("hard_bounce", "invalid", "invalid_email", "blocked"):
+        pending_registrations.pop(email, None)
+        pending_registrations.pop(f"reset:{email}", None)
+        app.logger.warning(f"Brevo webhook removed pending registration for bounced email: {email}")
+    return jsonify(status="ok"), 200
 
 # ---------- Rate limit & CSRF ----------
 limiter = Limiter(get_remote_address, app=app, default_limits=["60 per minute"])
@@ -144,7 +182,7 @@ ALLOWED_EXT = {".py", ".txt", ".zip"}
 pending_registrations = {}
 
 # ==========================================
-#         REGISTRATION WITH OTP + BOUNCE CHECK
+#         REGISTRATION WITH OTP + BREVO BOUNCE CHECK
 # ==========================================
 
 @app.route("/register", methods=["GET", "POST"])
@@ -201,7 +239,8 @@ Your verification code for DevSecOps Gate registration is:
 This code expires in 10 minutes. If you did not request this, ignore this email.
 """
         try:
-            send_email_via_brevo(email, 'DevSecOps Gate - Your OTP Verification Code', body)
+            send_res = send_email_via_brevo(email, 'DevSecOps Gate - Your OTP Verification Code', body)
+            message_id = send_res.get("messageId") if isinstance(send_res, dict) else None
         except Exception:
             app.logger.exception("Failed to send OTP email via Brevo")
             pending_registrations.pop(email, None)
@@ -210,9 +249,8 @@ This code expires in 10 minutes. If you did not request this, ignore this email.
                 error="Invalid email. Unable to deliver verification email. Please enter a valid email."
             )
 
-        # Wait briefly and check if Brevo bounced the email immediately (e.g. Gmail 550 user not found)
-        time.sleep(1.5)
-        if check_brevo_email_bounced(email):
+        # Check Brevo for immediate hard bounce / invalid mailbox
+        if check_brevo_hard_bounce(email, message_id=message_id):
             pending_registrations.pop(email, None)
             return render_template(
                 "register.html",
@@ -228,7 +266,10 @@ This code expires in 10 minutes. If you did not request this, ignore this email.
 def verify_otp():
     email = session.get('pending_email')
     if not email or email not in pending_registrations:
-        return redirect(url_for('register'))
+        return render_template(
+            "register.html",
+            error="Invalid email. This email address does not exist. Please enter a valid email."
+        )
 
     pending = pending_registrations[email]
     if time.time() > pending["expires_at"]:
@@ -262,7 +303,7 @@ def verify_otp():
 def resend_otp():
     email = session.get('pending_email')
     if not email or email not in pending_registrations:
-        return redirect(url_for('register'))
+        return render_template("register.html", error="Invalid email. Please register again with a valid email.")
 
     pending = pending_registrations[email]
     new_otp = str(random.randint(100000, 999999))
@@ -282,7 +323,9 @@ This code expires in 10 minutes.
         return render_template("verify_otp.html", email=email, error="A new OTP has been sent to your email.")
     except Exception:
         app.logger.exception("Failed to resend OTP")
-        return render_template("verify_otp.html", email=email, error="Failed to resend OTP. Try again later.")
+        pending_registrations.pop(email, None)
+        session.pop('pending_email', None)
+        return render_template("register.html", error="Invalid email. Unable to deliver email. Please enter a valid email.")
 
 # ==========================================
 #             LOGIN / LOGOUT / RESET
@@ -602,6 +645,7 @@ csrf.exempt(scan_ui)
 csrf.exempt(scan_url)
 csrf.exempt(scan_apk)
 csrf.exempt(scan_api)
+csrf.exempt(brevo_webhook)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
