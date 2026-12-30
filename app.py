@@ -180,7 +180,7 @@ def login():
 
     return render_template("login.html")
 
-@app.route("/logout")
+@app.route("/logout", methods=["GET", "POST"])
 @login_required
 def logout():
     logout_user()
@@ -371,6 +371,11 @@ def run_scans(filepath):
 @login_required
 def index():
     return render_template("index.html", user=current_user.username)
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    return render_template("dashboard.html", user=current_user.username)
 
 def _check_ext(filename):
     ext = os.path.splitext(filename)[1].lower()

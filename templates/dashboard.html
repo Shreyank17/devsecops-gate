@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>DevSecOps Gate | Dashboard</title>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;600&display=swap" rel="stylesheet">
+  <style>
+    body { background-color: #0a0a0a; color: #00ff41; font-family: 'Fira Code', monospace; margin: 0; padding: 40px 20px; min-height: 100vh;
+      background-image: linear-gradient(rgba(0, 255, 65, 0.05) 1px, transparent 1px), linear-gradient(90deg, rgba(0, 255, 65, 0.05) 1px, transparent 1px);
+      background-size: 30px 30px; }
+    .container { max-width: 800px; margin: 0 auto; }
+    .terminal-window { background-color: #111; border: 1px solid #333; border-radius: 8px; box-shadow: 0 0 20px rgba(0, 255, 65, 0.1); overflow: hidden; }
+    .terminal-header { background-color: #1a1a1a; padding: 10px 15px; display: flex; align-items: center; border-bottom: 1px solid #333; }
+    .dot { height: 12px; width: 12px; border-radius: 50%; margin-right: 8px; }
+    .dot.red { background-color: #ff5f56; } .dot.yellow { background-color: #ffbd2e; } .dot.green { background-color: #27c93f; }
+    .terminal-title { color: #888; font-size: 12px; margin-left: auto; margin-right: auto; }
+    .terminal-body { padding: 30px; }
+    h1 { color: #00ff41; text-align: center; text-shadow: 0 0 10px rgba(0,255,65,0.5); margin-bottom: 5px; font-size: 22px; }
+    p.subtitle { text-align: center; color: #888; font-size: 14px; margin-bottom: 30px; }
+    .user-card { border: 1px solid #333; border-radius: 6px; padding: 20px; margin-bottom: 25px; text-align: center; }
+    .user-card .label { color: #888; font-size: 12px; text-transform: uppercase; letter-spacing: 1px; }
+    .user-card .name { color: #00ff41; font-size: 20px; font-weight: 600; margin-top: 8px; text-shadow: 0 0 8px rgba(0,255,65,0.4); }
+    .actions { display: flex; flex-direction: column; gap: 12px; }
+    a.btn, button.btn { display: block; width: 100%; padding: 14px; text-align: center; background: transparent;
+      color: #00ff41; border: 1px solid #00ff41; border-radius: 4px; font-family: inherit; font-size: 15px;
+      font-weight: 600; cursor: pointer; text-decoration: none; box-sizing: border-box; transition: 0.3s; letter-spacing: 1px; }
+    a.btn:hover, button.btn:hover { background: #00ff41; color: #0a0a0a; box-shadow: 0 0 15px rgba(0,255,65,0.5); }
+    button.btn.danger { border-color: #ff003c; color: #ff003c; }
+    button.btn.danger:hover { background: #ff003c; color: #0a0a0a; box-shadow: 0 0 15px rgba(255,0,60,0.5); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="terminal-window">
+      <div class="terminal-header">
+        <div class="dot red"></div><div class="dot yellow"></div><div class="dot green"></div>
+        <div class="terminal-title">root@devsecops-gate:~# dashboard</div>
+      </div>
+      <div class="terminal-body">
+        <h1>[ USER DASHBOARD ]</h1>
+        <p class="subtitle">> Session active</p>
+
+        <div class="user-card">
+          <div class="label">Logged in as</div>
+          <div class="name">{{ user }}</div>
+        </div>
+
+        <div class="actions">
+          <a class="btn" href="/">🛡️ OPEN SECURITY SCANNER</a>
+
+          <form method="POST" action="/logout" style="margin: 0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn danger">🚪 LOGOUT</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
