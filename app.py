@@ -1,6 +1,8 @@
 from flask import Flask, request, jsonify, render_template, redirect, url_for
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
+from email_validator import validate_email, EmailNotValidError
+from disposable_email_domains import blocklist
 import os, uuid, subprocess, json, sqlite3
 from functools import wraps
 import hmac
@@ -126,6 +128,21 @@ def register():
 
         if not username or not email or not password:
             return render_template("register.html", error="All fields are required.")
+
+        # --- LAYER 1: Validate email format + deliverability (MX record check) ---
+        try:
+            email_info = validate_email(email, check_deliverability=True)
+            email = email_info.normalized
+        except EmailNotValidError as e:
+            return render_template("register.html", error=str(e))
+
+        # --- LAYER 2: Block disposable email domains ---
+        domain = email.rsplit("@", 1)[-1].lower()
+        if domain in blocklist:
+            return render_template(
+                "register.html",
+                error="Disposable email addresses are not allowed. Please use a permanent email."
+            )
 
         with sqlite3.connect('users.db') as conn:
             existing = conn.execute(
