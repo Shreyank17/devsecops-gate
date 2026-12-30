@@ -52,6 +52,12 @@
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" class="btn danger">🚪 LOGOUT</button>
           </form>
+
+          <form method="POST" action="/delete_account" style="margin: 0;"
+                onsubmit="return confirm('WARNING: This will permanently delete your account and cannot be undone. Continue?');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn danger">🗑️ DELETE ACCOUNT</button>
+          </form>
         </div>
       </div>
     </div>

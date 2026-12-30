@@ -82,7 +82,7 @@ def init_db():
 
 init_db()
 
-# ---------- Login Manager (MUST be defined before @user_loader) ----------
+# ---------- Login Manager (MUST be before @user_loader) ----------
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
@@ -525,6 +525,23 @@ def index():
 @login_required
 def dashboard():
     return render_template("dashboard.html", user=current_user.username)
+
+@app.route("/delete_account", methods=["POST"])
+@login_required
+def delete_account():
+    user_id = current_user.id
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT email FROM users WHERE id = %s", (user_id,))
+            row = cur.fetchone()
+            if row:
+                email = row[0]
+                cur.execute("DELETE FROM pending_otps WHERE email = %s OR email = %s", (email, f"reset:{email}"))
+            cur.execute("DELETE FROM users WHERE id = %s", (user_id,))
+        conn.commit()
+
+    logout_user()
+    return render_template("login.html", error="Your account has been permanently deleted.")
 
 def _check_ext(filename):
     ext = os.path.splitext(filename)[1].lower()
