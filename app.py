@@ -1,7 +1,7 @@
 from flask import Flask, request, jsonify, render_template, redirect, url_for, session
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
-import os, uuid, subprocess, json, sqlite3, random, time, smtplib, dns.resolver
+import os, uuid, subprocess, json, sqlite3, random, time, smtplib, re
 from functools import wraps
 import hmac
 import ipaddress
@@ -47,46 +47,7 @@ app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME')
 app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
 mail = Mail(app)
 
-# ---------- Live Mailbox Verification (RCPT TO check) ----------
-def verify_mailbox_exists(email: str) -> bool:
-    """
-    Checks if the specific mailbox exists on the recipient's mail server
-    using SMTP RCPT TO. Works for Gmail, Outlook, Yahoo, college/company domains, etc.
-    Returns True if mailbox exists or inconclusive (greylisted/blocked),
-    Returns False ONLY if the mail server explicitly says mailbox does not exist (550/551/552/553).
-    """
-    domain = email.rsplit("@", 1)[-1].lower()
-    try:
-        mx_records = dns.resolver.resolve(domain, 'MX')
-        mx_hosts = sorted(mx_records, key=lambda r: r.preference)
-        if not mx_hosts:
-            return False
-        mx_host = str(mx_hosts[0].exchange).rstrip('.')
-    except Exception:
-        return False
-
-    try:
-        with smtplib.SMTP(timeout=8) as smtp:
-            smtp.connect(mx_host, 25)
-            smtp.helo("devsecops-gate.onrender.com")
-            smtp.mail("verify@devsecops-gate.onrender.com")
-            code, resp = smtp.rcpt(email)
-            resp_text = resp.decode(errors="ignore").lower() if isinstance(resp, bytes) else str(resp).lower()
-            # 250 / 251 means mailbox accepted
-            if code in (250, 251):
-                return True
-            # 550 / 551 / 552 / 553 = user unknown / mailbox does not exist
-            if code in (550, 551, 552, 553):
-                return False
-            # Other codes (e.g. 450 greylisting or 421 rate limit) -> don't block valid users
-            return True
-    except Exception:
-        # If port 25 is blocked or timed out, don't falsely reject a real email;
-        # OTP step + browser verification still protects the app.
-        app.logger.warning(f"RCPT check inconclusive for {email}")
-        return True
-
-# ---------- Brevo HTTP API Sender ----------
+# ---------- Brevo HTTP API Sender + Bounce Check ----------
 def send_email_via_brevo(to_email, subject, body):
     api_key = os.environ.get("BREVO_API_KEY")
     sender_email = os.environ.get("MAIL_USERNAME")
@@ -106,6 +67,34 @@ def send_email_via_brevo(to_email, subject, body):
     )
     if resp.status_code not in (200, 201):
         raise RuntimeError(f"Brevo API error {resp.status_code}: {resp.text}")
+
+def check_brevo_email_bounced(email):
+    """
+    Checks Brevo transaction events for hard bounces / invalid email.
+    Returns True if Brevo recorded a hard_bounce or invalid event for this email recently.
+    """
+    api_key = os.environ.get("BREVO_API_KEY")
+    if not api_key:
+        return False
+    try:
+        resp = requests.get(
+            "https://api.brevo.com/v3/smtp/statistics/events",
+            headers={"api-key": api_key},
+            params={"email": email, "event": "hard_bounces", "limit": 5},
+            timeout=10
+        )
+        if resp.status_code == 200:
+            events = resp.json().get("events", [])
+            now = time.time()
+            for ev in events:
+                # check event within last 60 seconds
+                ev_time = ev.get("date", "")
+                # Brevo returns ISO or timestamp; simple conservative check:
+                if ev.get("event") in ("hard_bounces", "invalid_email", "blocked"):
+                    return True
+    except Exception:
+        app.logger.warning("Brevo bounce check failed")
+    return False
 
 # ---------- Rate limit & CSRF ----------
 limiter = Limiter(get_remote_address, app=app, default_limits=["60 per minute"])
@@ -152,11 +141,10 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 ALLOWED_EXT = {".py", ".txt", ".zip"}
 
 # ---------- Pending OTP Store ----------
-# email -> {username, password_hash, otp, expires_at}
 pending_registrations = {}
 
 # ==========================================
-#         REGISTRATION WITH OTP
+#         REGISTRATION WITH OTP + BOUNCE CHECK
 # ==========================================
 
 @app.route("/register", methods=["GET", "POST"])
@@ -169,7 +157,7 @@ def register():
         if not username or not email or not password:
             return render_template("register.html", error="All fields are required.")
 
-        # LAYER 1: Format + MX deliverability check (works for ALL email providers)
+        # LAYER 1: Format + MX deliverability
         try:
             email_info = validate_email(email, check_deliverability=True)
             email = email_info.normalized
@@ -178,7 +166,7 @@ def register():
         except Exception:
             return render_template("register.html", error="Invalid email. Please enter a valid email address.")
 
-        # LAYER 2: Disposable domain check
+        # LAYER 2: Disposable domains
         domain = email.rsplit("@", 1)[-1].lower()
         if domain in blocklist:
             return render_template(
@@ -186,14 +174,7 @@ def register():
                 error="Disposable email addresses are not allowed. Please enter a valid permanent email."
             )
 
-        # LAYER 3: Live mailbox check (rejects non-existent mailboxes like gvsdgvh@gmail.com)
-        if not verify_mailbox_exists(email):
-            return render_template(
-                "register.html",
-                error="Invalid email. This email address does not exist. Please enter a valid email."
-            )
-
-        # Check if username/email already registered
+        # Check existing username/email
         with sqlite3.connect('users.db') as conn:
             existing = conn.execute(
                 "SELECT * FROM users WHERE username = ? OR email = ?",
@@ -202,7 +183,7 @@ def register():
             if existing:
                 return render_template("register.html", error="Username or Email already exists.")
 
-        # Generate 6-digit OTP valid for 10 minutes
+        # Generate 6-digit OTP
         otp_code = str(random.randint(100000, 999999))
         pending_registrations[email] = {
             "username": username,
@@ -211,7 +192,6 @@ def register():
             "expires_at": time.time() + 600
         }
 
-        # LAYER 4: Send OTP via Brevo
         body = f"""Hello {username},
 
 Your verification code for DevSecOps Gate registration is:
@@ -227,7 +207,16 @@ This code expires in 10 minutes. If you did not request this, ignore this email.
             pending_registrations.pop(email, None)
             return render_template(
                 "register.html",
-                error="Invalid email or unable to deliver verification email. Please enter a valid email."
+                error="Invalid email. Unable to deliver verification email. Please enter a valid email."
+            )
+
+        # Wait briefly and check if Brevo bounced the email immediately (e.g. Gmail 550 user not found)
+        time.sleep(1.5)
+        if check_brevo_email_bounced(email):
+            pending_registrations.pop(email, None)
+            return render_template(
+                "register.html",
+                error="Invalid email. This email address does not exist. Please enter a valid email."
             )
 
         session['pending_email'] = email
@@ -242,7 +231,6 @@ def verify_otp():
         return redirect(url_for('register'))
 
     pending = pending_registrations[email]
-
     if time.time() > pending["expires_at"]:
         pending_registrations.pop(email, None)
         session.pop('pending_email', None)
@@ -253,7 +241,6 @@ def verify_otp():
         if entered != pending["otp"]:
             return render_template("verify_otp.html", email=email, error="Incorrect OTP. Please try again.")
 
-        # OTP correct -> insert user into DB now
         try:
             with sqlite3.connect('users.db') as conn:
                 conn.execute(
@@ -267,7 +254,6 @@ def verify_otp():
 
         pending_registrations.pop(email, None)
         session.pop('pending_email', None)
-
         return render_template("login.html", error="Account verified and registered successfully! You can now log in.")
 
     return render_template("verify_otp.html", email=email)

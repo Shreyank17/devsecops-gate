@@ -12,4 +12,3 @@ detect-secrets
 pip-audit
 email-validator
 disposable-email-domains
-dnspython
